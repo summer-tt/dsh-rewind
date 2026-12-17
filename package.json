@@ -1,6 +1,11 @@
 {
   "name": "dsh-rewind-plugin",
-  "version": "0.28.1",
+  "version": "0.28.1+1.0",
+  "x-fork": {
+    "upstream": "SiriLee/dsh-rewind",
+    "upstreamVersion": "0.28.1",
+    "upstreamCommit": "6b96d20656c5c784a3edc925e0339e879f71f800"
+  },
   "description": "In-window conversation rewind with workspace file restore",
   "icon": "./assets/icon.svg",
   "keywords": [

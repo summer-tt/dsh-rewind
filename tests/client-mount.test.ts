@@ -422,6 +422,14 @@ describe('user-action slot entry', () => {
       selector({ nodes: { values: () => nodes } })) as unknown as UserActionSlotProps['useChat']
   }
 
+  it('passes the durable id to the side history gate before showing an action', () => {
+    const eligible = vi.fn((_id: string, target: string | number) => target !== 'inherited')
+    const Entry = rewindSlotEntry(eligible, () => {}, takeoverStore())
+    const container = render(Entry, { sessionId: 'side', messageId: 'inherited', useChat: useChatOver([]), t })
+    expect(eligible).toHaveBeenCalledWith('side', 'inherited')
+    expect(rewoundButton(container)).toBeNull()
+  })
+
   it('renders the gated button and opens the message by identity', () => {
     const opened: { target: { sessionId: string; messageId: string }; anchor: HTMLElement; text: string }[] = []
     const Entry = rewindSlotEntry(() => true, (target, anchor, text) => opened.push({ target, anchor, text }), takeoverStore())

@@ -17,7 +17,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { FileSystem, FsTargetKey, FsVersion } from '@deepseek-ai/dsh-fs'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, type Session, type SessionSeq } from '@deepseek-ai/dsh-session'
+import { buildForkSeed, buildSessionHeader, SessionId, SessionLogOffset, type Session, type SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { apply } from '../src/index.ts'
 import { REWIND_MARKER_SOURCE } from '../src/rewind.ts'
@@ -308,6 +308,108 @@ describe('v1 health', () => {
     expect(status).toBe(200)
     expect(result).toEqual({ ok: true, value: { contract: 1 } })
     expect(h.routes.get(`${V1}/health`)?.methods).toEqual(['GET'])
+  })
+})
+
+describe('side conversations', () => {
+  function fork(source: Session, side = true): Session {
+    const id = SessionId(side ? 'side' : 'branch')
+    const events = source.snapshotEvents()
+    const seed = buildForkSeed(events, events.at(-1)!.seq)
+    const header = buildSessionHeader(id, {
+      isSeeded: true,
+      ...(side ? { origin: 'side', parentSession: source.id } as const : {}),
+    })
+    return newSession(id, seed, header, SessionLogOffset(events.length))
+  }
+
+  it('lists only local prompts and rewinds the side log by message id without changing its source', async () => {
+    const h = await harness()
+    const main = h.session('main')
+    const inherited = h.appendUser(main, 'main question')
+    const side = fork(main)
+    const sourceEvents = main.snapshotEvents()
+    const candidates = async () => valueOf((await h.api('/api/dsh-rewind/candidates', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: side.id }),
+    })).result)['candidates']
+    h.agentFor(side)
+    expect(await candidates()).toEqual([])
+    const own = h.appendUser(side, 'side question')
+    const next = h.appendUser(side, 'follow-up')
+    expect(await candidates()).toEqual([expect.objectContaining({ seq: next.seq }), expect.objectContaining({ seq: own.seq })])
+    const preview = await h.preview(side, own.seq)
+    expect(valueOf(preview.result)['withdraw']).toMatchObject({ text: 'side question' })
+    const result = await h.commit(side, { mode: 'conversation', messageId: own.message.id, headSeq: side.seq - 1 })
+    expect(result.status).toBe(200)
+    expect(await candidates()).toEqual([])
+    expect(side.surface.nodes).toContain(inherited.seq)
+    expect(hasMarker(side)).toBe(true)
+    expect(main.snapshotEvents()).toEqual(sourceEvents)
+    expect(main.surface.nodes).toEqual([inherited.seq])
+  })
+
+  it('rejects inherited ids and seqs before cancellation or restore, preserving ordinary fork behavior', async () => {
+    const h = await harness()
+    const main = h.session('main')
+    const inherited = h.appendUser(main)
+    const side = fork(main)
+    const control = makeControl(side, 'running')
+    h.agents.set(side.id, control.agent)
+    const headSeq = side.seq - 1
+    expect(errorCode((await h.preview(side, inherited.seq)).result)).toBe('target-missing')
+    for (const mode of ['conversation', 'both', 'files']) {
+      const result = await h.commit(side, { messageId: inherited.message.id, mode, headSeq })
+      expect(errorCode(result.result)).toBe('target-missing')
+    }
+    expect(control.cancel).not.toHaveBeenCalled()
+    expect(side.seq - 1).toBe(headSeq)
+    const branch = fork(main, false)
+    h.agentFor(branch)
+    expect((await h.preview(branch, inherited.seq)).status).toBe(200)
+  })
+
+  it('refuses to expand a confirmed file list when another session edits the workspace', async () => {
+    const h = await harness()
+    const main = h.session('main')
+    h.appendUser(main)
+    const side = fork(main)
+    const path = join(h.ws, 'shared.txt')
+    const other = join(h.ws, 'other.txt')
+    await writeFile(path, 'original')
+    await writeFile(other, 'original')
+    const own = await h.runUserStep(side, 'side edit')
+    await h.runTool(side, path, 'side edit')
+    await h.runTool(side, other, 'original')
+    const body = { seq: own.seq, mode: 'both', headSeq: side.seq - 1 }
+    const badRequest = await h.commit(side, { ...body, confirmedChanges: [{ path, action: 'invalid' }] })
+    expect(badRequest.status).toBe(400)
+    const preview = await h.preview(side, own.seq)
+    const { changes } = valueOf(preview.result)['files'] as { changes: unknown[] }
+    expect(changes).toEqual([{ path, action: 'restore' }])
+    await writeFile(other, 'new main edit')
+    const commit = await h.commit(side, { ...body, confirmedChanges: changes })
+    expect(valueOf(commit.result)['files']).toMatchObject({ restored: [], deleted: [], failed: expect.arrayContaining([expect.objectContaining({ path: other })]) })
+    expect(await readFile(path, 'utf8')).toBe('side edit')
+    expect(await readFile(other, 'utf8')).toBe('new main edit')
+    expect(hasMarker(side)).toBe(true)
+  })
+
+  it.each(['conversation', 'both'])('uses only side checkpoints for %s in a shared workspace', async mode => {
+    const h = await harness()
+    const main = h.session('main')
+    const path = join(h.ws, 'shared.txt')
+    await writeFile(path, 'original')
+    await h.runUserStep(main, 'main edit')
+    await h.runTool(main, path, 'main version')
+    const side = fork(main)
+    const own = await h.runUserStep(side, 'side edit')
+    await h.runTool(side, path, 'side version')
+    const preview = await h.preview(side, own.seq)
+    expect(valueOf(preview.result)['files']).toMatchObject({ available: true, changes: [{ path, action: 'restore' }] })
+    const confirmedChanges = mode === 'both' ? [{ path, action: 'restore' }] : undefined
+    expect((await h.commit(side, { seq: own.seq, mode, headSeq: side.seq - 1, confirmedChanges })).status).toBe(200)
+    expect(await readFile(path, 'utf8')).toBe(mode === 'both' ? 'main version' : 'side version')
+    expect(hasMarker(main)).toBe(false)
   })
 })
 

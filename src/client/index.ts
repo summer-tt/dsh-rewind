@@ -35,7 +35,7 @@ import { installChatViewVisibility } from './visibility.ts'
 import { installRowAction, type SlotLedger } from './mount.tsx'
 import { rewindActionRenderer, rewindSlotEntry } from './action.tsx'
 import { createPendingBridge } from './pending-mount.tsx'
-import { composerSurface, isRewindInertSession, runRewindAndFill, writeComposer } from './rewind-flow.ts'
+import { composerSurface, isRewindInertSession, isSideTarget, otherComposerFocused, runRewindAndFill, writeComposer } from './rewind-flow.ts'
 import type { MessageImageRef } from './hidden.ts'
 import { createCommandFace } from './command-takeover.ts'
 import { CommandConflicts } from './command-conflicts.ts'
@@ -78,8 +78,8 @@ export const inject = ['slots', 'sessions', 'locale', 'commandUi', 'configForms'
 
 const NS = 'dsh-rewind'
 
-/** The harness-declared session slot the pending layer mounts through (renders portals only). */
-const HEADER_ACTIONS_SLOT = 'conversation.session.header.actions'
+/** Embedded side conversations share the composer with the main view but have no session header. */
+const COMPOSER_DOCK_SLOT = 'conversation.composer.dock'
 
 /** The official per-message action seat on durable user rows. */
 const USER_ACTIONS_SLOT = 'conversation.chat.user-actions'
@@ -95,7 +95,11 @@ type DurableImageRef = Parameters<SessionFace['readAttachment']>[0]
  * package and survives harness version drift.
  */
 interface SessionInputResolverLike {
-  for(actx: unknown): { setDraft(text: string): void; focus(): void }
+  for(actx: unknown): {
+    setDraft(text: string): void
+    focus(): void
+    readonly state?: { getSnapshot(): { readonly draft: string } }
+  }
 }
 
 /**
@@ -217,22 +221,21 @@ export function apply(ctx: ClientContext): void {
     installChatViewVisibility(ctx)
 
     // ---- shared session/chat capabilities for the text flow ----
-    // `sessionOf` resolves a session id to its live face; `isMainViewSession`
-    // is the session switch check the composer refill needs (fill only the
-    // session the rewind actually happened in).
     const sessionOf = (sessionId: string): SessionFace | undefined =>
       ctx.sessions.binding(sessionId as SessionId)?.session
-    /**
-     * Whether a session is the one the MAIN VIEW retains — what
-     * `SessionListState.current` used to say before 0.1.6-alpha.2 deleted it; it
-     * is the `mainView` count `ui-session` itself checks. A predicate rather
-     * than "the current session id", so two windows cannot pick the wrong one.
-     */
-    const isMainViewSession = (sessionId: string): boolean =>
-      (ctx.sessions.list.getSnapshot().byId[sessionId as SessionId]?.retainedBy.mainView ?? 0) > 0
-    /** Whether the session is a side conversation, which this surface leaves alone. */
-    const isSideSession = (sessionId: string): boolean =>
-      ctx.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'side'
+    const summaryOf = (sessionId: string) => ctx.sessions.list.getSnapshot().byId[sessionId as SessionId]
+    // The optional sidechat plugin contributes this retain source only when installed.
+    const retainedForChat = (row: ReturnType<typeof summaryOf>): boolean => {
+      if (!row) return false
+      const sources: Readonly<Record<string, number | undefined>> = row.retainedBy
+      return (sources['mainView'] ?? 0) > 0 || (row.origin === 'side' && (sources['sidechat'] ?? 0) > 0)
+    }
+    const canRefill = (sessionId: string): boolean => {
+      const row = summaryOf(sessionId)
+      if (!retainedForChat(row)) return false
+      // The sidebar can retain background tabs. Never focus or overwrite a hidden draft.
+      return row?.origin !== 'side' || composerSurface(sessionId)?.closest('[hidden], [inert], [aria-hidden="true"]') === null
+    }
     /** Locale switches re-render the pending layer's portaled labels. */
     const subscribeLocale = (cb: () => void): (() => void) => ctx.locale.subscribe(cb)
 
@@ -243,12 +246,13 @@ export function apply(ctx: ClientContext): void {
      * The session's composer facade (draft write + focus), resolved lazily
      * through `ctx.get`; `scope` is reached via `sessions.scope`. Never throws.
      */
-    const composerFacade = (sessionId: string): { setDraft(text: string): void; focus(): void } | undefined => {
+    const composerFacade = (sessionId: string) => {
       const conversation = (ctx as { get(name: string): unknown }).get('conversation') as { input?: SessionInputResolverLike } | undefined
       const input = conversation?.input
       const scope = (ctx.sessions as { scope?: (id: SessionId) => unknown }).scope?.(sessionId as SessionId)
       if (input === undefined || scope === undefined) return undefined
       return {
+        hasDraft: () => (input.for(scope).state?.getSnapshot().draft ?? '').trim() !== '',
         setDraft: (draft: string) => { input.for(scope).setDraft(draft) },
         focus: () => {
           // Mobile: let the user's tap focus and reveal the composer.
@@ -321,7 +325,7 @@ export function apply(ctx: ClientContext): void {
           rewindLog.warn('refill', `image read threw for ${ref.attachmentId}`, error)
         }
       }
-      if (files.length === 0) return
+      if (files.length === 0 || sessionOf(sessionId) !== session || !canRefill(sessionId)) return
       try {
         const drafts = conversation.createDrafts(sessionId as SessionId, files, session.getSnapshot().subagent === null)
         const admitted = conversation.input.for(scope).addAttachments(drafts.map(draft => draft.id))
@@ -344,7 +348,9 @@ export function apply(ctx: ClientContext): void {
      */
     const setComposerText = (sessionId: string, text: string): boolean => {
       try {
-        return writeComposer(text, composerFacade(sessionId), sessionId)
+        const facade = composerFacade(sessionId)
+        if (facade?.hasDraft()) return false
+        return writeComposer(text, facade, sessionId)
       } catch (error) {
         rewindLog.warn('refill', 'composer write threw', error)
         return false
@@ -356,6 +362,7 @@ export function apply(ctx: ClientContext): void {
      * back on close, the same channel the harness uses for its own dismissals.
      */
     const focusComposer = (sessionId: string): void => {
+      if (!canRefill(sessionId) || otherComposerFocused(sessionId)) return
       try {
         composerFacade(sessionId)?.focus()
       } catch (error) {
@@ -397,14 +404,12 @@ export function apply(ctx: ClientContext): void {
     // take the face over through `ctx.dshRewind` (see command-takeover.ts).
     const commandUi = ctx.get('commandUi') as CommandUiContract
 
-    /**
-     * Whether a session may be rewound: bound, not a direct subagent, and not a
-     * side conversation. The command stays available with no candidates so its
-     * picker can open empty.
-     */
-    const canRewindIn = (sessionId: string): boolean => {
-      const face = sessionOf(sessionId)
-      return face !== undefined && !isRewindInertSession(face.getSnapshot()) && !isSideSession(sessionId)
+    /** Commands can open an empty picker. Row actions also check the side conversation's fork boundary. */
+    const canRewindIn = (sessionId: string, target?: RewindTarget): boolean => {
+      const binding = ctx.sessions.binding(sessionId as SessionId)
+      const row = summaryOf(sessionId)
+      if (!binding || row?.origin === 'subagent' || isRewindInertSession(binding.session.getSnapshot())) return false
+      return target === undefined || row?.origin !== 'side' || isSideTarget(binding.eventSource.getSnapshot(), target)
     }
 
     // A Host command owns its name. Read the Session's Host catalog at open /
@@ -434,29 +439,39 @@ export function apply(ctx: ClientContext): void {
       }
       return undefined
     }
-    const conflicts = new CommandConflicts(readHostCommands)
-    let current: string | undefined
+    // The main view and each side tab can have different Host command catalogs.
+    const conflicts = new Map<string, CommandConflicts>()
+    const hostCandidates = new Map<string, readonly RewindCandidate[]>()
     const syncSession = (): void => {
       const { ids, byId } = ctx.sessions.list.getSnapshot()
-      const sessionId = ids.find(id => (byId[id]?.retainedBy.mainView ?? 0) > 0)
-      if (sessionId === undefined || sessionId === current) return
-      current = sessionId
-      void conflicts.check(sessionId)
+      for (const id of conflicts.keys()) {
+        if (retainedForChat(byId[id as SessionId])) continue
+        conflicts.delete(id)
+        hostCandidates.delete(id)
+      }
+      for (const id of ids) {
+        if (conflicts.has(id) || !retainedForChat(byId[id])) continue
+        const catalog = new CommandConflicts(readHostCommands)
+        conflicts.set(id, catalog)
+        void catalog.check(id)
+      }
     }
     yield ctx.sessions.list.subscribe(syncSession)
     syncSession()
-    yield ctx.on('connection/reset', () => { if (current !== undefined) void conflicts.check(current) })
+    yield ctx.on('connection/reset', () => {
+      for (const [id, catalog] of conflicts) void catalog.check(id)
+    })
     if (remote !== undefined) {
       yield remote.$on('agent-preset/selected', (sessionId) => {
-        if (current !== undefined && String(sessionId) === current) void conflicts.check(current)
+        if (typeof sessionId === 'string') void conflicts.get(sessionId)?.check(sessionId)
       })
     }
 
     /** Internal host candidate read for the picker. */
-    const hostCandidates = new Map<string, readonly RewindCandidate[]>()
     const fetchHostCandidates = async (face: SessionFace): Promise<readonly RewindCandidate[]> => {
       const cached = hostCandidates.get(face.sessionId)
       const next = await candidatesOverApi(face.sessionId)
+      if (sessionOf(face.sessionId) !== face) return []
       if (next === undefined) return cached ?? []
       hostCandidates.set(face.sessionId, next)
       return next
@@ -469,7 +484,10 @@ export function apply(ctx: ClientContext): void {
       return card ?? surface ?? document.body
     }
 
-    // The popup shared by `/rewind` and its alias `/undo`.
+    // DSH consumes the command and restores the input focus after awaiting onSelect.
+    // Open the mode panel after that handoff, unless its session has gone away.
+    let openTimer: number | undefined
+    yield () => window.clearTimeout(openTimer)
     const rewindPopupSpec: PopupSelectSpec = {
       kind: 'popupSelect',
       options: async session => {
@@ -481,17 +499,11 @@ export function apply(ctx: ClientContext): void {
         if (face === undefined) return
         const candidate = hostCandidates.get(face.sessionId)?.find(candidate => candidate.seq === Number(option.id))
         if (candidate === undefined) return
-        openPopover({
-          session: face,
-          target: candidate.seq,
-          preview: candidate.preview,
-          anchor: composerAnchor(face.sessionId),
-          t,
-          checkpointingEnabled: checkpointingEnabled(),
-          previewCall: previewOverApi,
-          focusComposer,
-          onRewind: mode => { void runRewindAndFill(face, candidate.seq, mode, isMainViewSession, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
-        })
+        window.clearTimeout(openTimer)
+        openTimer = window.setTimeout(() => {
+          if (sessionOf(face.sessionId) !== face || !canRefill(face.sessionId) || otherComposerFocused(face.sessionId)) return
+          openRewindFor(face.sessionId, candidate.seq, composerAnchor(face.sessionId), candidate.preview, 'above')
+        }, 0)
       },
     }
 
@@ -501,7 +513,7 @@ export function apply(ctx: ClientContext): void {
       label: () => t(name === REWIND ? 'command.rewindLabel' : 'command.undoLabel'),
       description: () => t(name === REWIND ? 'command.description' : 'command.undoDescription'),
       icon: RewindIcon,
-      available: session => canRewindIn(session.sessionId) && conflicts.allows(name),
+      available: session => canRewindIn(session.sessionId) && conflicts.get(session.sessionId)?.allows(name) !== false,
       ui: rewindPopupSpec,
     })
 
@@ -519,20 +531,17 @@ export function apply(ctx: ClientContext): void {
      * @param sessionId - the session rendering the target row.
      * @param target - the target message: its log seq, or its durable message id.
      * @param preview - the target's text when the caller knows it (popover seed).
-     * @returns whether the panel opened; a missing session is the only refusal.
+     * @returns whether the session and target still allow the panel to open.
      */
-    const openRewindFor = (
+    function openRewindFor(
       sessionId: string,
       target: RewindTarget,
       anchor: HTMLElement,
       preview = '',
       placement: 'above' | 'below' = 'below',
-    ): boolean => {
+    ): boolean {
       const face = sessionOf(sessionId)
-      if (face === undefined) {
-        rewindLog.warn('action', 'rewind action clicked with no session binding')
-        return false
-      }
+      if (face === undefined || !canRewindIn(sessionId, target)) return false
       openPopover({
         session: face,
         target,
@@ -540,10 +549,14 @@ export function apply(ctx: ClientContext): void {
         anchor,
         placement,
         t,
+        sideConversation: summaryOf(sessionId)?.origin === 'side',
         checkpointingEnabled: checkpointingEnabled(),
         previewCall: previewOverApi,
         focusComposer,
-        onRewind: mode => { void runRewindAndFill(face, target, mode, isMainViewSession, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
+        onRewind: (mode, confirmed) => {
+          const stillMounted = (id: string) => sessionOf(id) === face && canRefill(id)
+          void runRewindAndFill(face, target, mode, stillMounted, setComposerText, restoreImages, code => t(contractErrorKey(code)), confirmed)
+        },
       })
       return true
     }
@@ -551,7 +564,6 @@ export function apply(ctx: ClientContext): void {
     // ---- button-face takeover (hide the trigger, lend the panel) ----
     const buttons = createButtonFace({
       open: input => {
-        if (!canRewindIn(input.sessionId)) return false
         if (!(input.anchor instanceof HTMLElement) || !input.anchor.isConnected) return false
         return openRewindFor(input.sessionId, input.seq, input.anchor, input.text ?? '', input.placement)
       },
@@ -607,9 +619,9 @@ export function apply(ctx: ClientContext): void {
     // A zero-UI session-scoped anchor; the layer works only while the inbox
     // holds steering rows.
     try {
-      yield slots.inject(HEADER_ACTIONS_SLOT, () => slots.register(
-        { name: HEADER_ACTIONS_SLOT, id: 'dsh-rewind-pending', order: 1000 },
-        createPendingBridge({ sessionOf, setComposerText, restoreImages, t, subscribeLocale, takeover }),
+      yield slots.inject(COMPOSER_DOCK_SLOT, () => slots.register(
+        { name: COMPOSER_DOCK_SLOT, id: 'dsh-rewind-pending', order: 1000 },
+        createPendingBridge({ sessionOf, canRefill, setComposerText, restoreImages, t, subscribeLocale, takeover }),
       ))
     } catch (error) {
       rewindLog.error('retract', 'pending retract mount failed', error)

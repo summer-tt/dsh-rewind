@@ -26,6 +26,8 @@ The plugin targets one channel and reads the targeted version's shape only (no
 | Seam | Implementation |
 | --- | --- |
 | Host session log | `session.readEvents()` |
+| Side conversation | `origin === 'side'`, `session.inheritedEventCount` on the Host and the latest inherited `session/end-seed` in the Client event window |
+| Pending steering | `conversation.composer.dock` provides the session scope in both the main view and embedded side tabs |
 | Host working directory | `ctx.workingDirectory.ensure(agent)` — the base the fs tools resolve against |
 | Client composer refill | `conversation.input.setDraft` facade, else the `[data-composer-input]` DOM fill |
 | Client image restore | `SessionFace.readAttachment` (complete `ImageAttachmentRef`) + `conversation.createDrafts(..., uploadImages)` |

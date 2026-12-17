@@ -50,6 +50,7 @@ interface PendingTarget {
 /** The capability inputs the bridge closes over (all identity-stable). */
 export interface PendingBridgeDeps {
   sessionOf(sessionId: string): SessionFace | undefined
+  canRefill(sessionId: string): boolean
   setComposerText(sessionId: string, text: string): boolean
   restoreImages?(sessionId: string, images: readonly MessageImageRef[]): Promise<void>
   t: Translate
@@ -178,7 +179,10 @@ function RetractButton({ target, sessionId, deps }: {
       placement: 'below',
       t: deps.t,
       retract: { itemId: target.itemId, text: target.text },
-      onRetract: () => { void retractPending(session, target.itemId, target.text, deps.setComposerText, deps.restoreImages) },
+      onRetract: () => {
+        const stillMounted = () => resolveSession(deps, sessionId) === session && deps.canRefill(sessionId)
+        void retractPending(session, target.itemId, target.text, deps.setComposerText, deps.restoreImages, stillMounted)
+      },
     })
   }
   return (
@@ -288,7 +292,7 @@ function PendingRetractLayer({ sessionId, deps }: { sessionId: string; deps: Pen
 
 /**
  * Build the session-scoped slot entry that runs the pending layer. It renders
- * portals only — never header UI.
+ * portals only and occupies no space in the composer dock.
  * @param deps - session resolution, composer write, image restore, copy and locale.
  */
 export function createPendingBridge(deps: PendingBridgeDeps): (props: { readonly sessionId: string }) => ReactNode {

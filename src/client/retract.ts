@@ -33,6 +33,7 @@ import { composerText } from './rewind-flow.ts'
  * @param text - the target's complete text (null when it has no text block).
  * @param setComposerText - writes one session's composer draft.
  * @param restoreImages - restores the target's images into the composer draft.
+ * @param canRefill - whether the same session still owns a visible composer.
  */
 export async function retractPending(
   session: SessionFace,
@@ -40,6 +41,7 @@ export async function retractPending(
   text: string | null,
   setComposerText: (sessionId: string, text: string) => boolean,
   restoreImages?: (sessionId: string, images: readonly MessageImageRef[]) => Promise<void>,
+  canRefill: () => boolean = () => true,
 ): Promise<void> {
   const steering = steeringItemsOf(inboxOf(session)?.['next-step'])
   const images = steering.find(item => item.id === itemId)?.images ?? []
@@ -63,7 +65,7 @@ export async function retractPending(
     if (id === itemId) removedTarget = true
   }
   // Refill only on a confirmed removal (see the failure note above).
-  if (!removedTarget) return
+  if (!removedTarget || !canRefill()) return
   if (images.length > 0 && restoreImages !== undefined) {
     try {
       await restoreImages(session.sessionId, images)
@@ -72,7 +74,7 @@ export async function retractPending(
     }
   }
   // Empty-composer guard: never clobber a draft the user is already editing.
-  if (text !== null && text !== '' && composerText(session.sessionId).trim() === '') {
+  if (text !== null && text !== '' && canRefill() && composerText(session.sessionId).trim() === '') {
     setComposerText(session.sessionId, text)
   }
 }

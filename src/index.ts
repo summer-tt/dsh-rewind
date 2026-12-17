@@ -36,6 +36,7 @@ import {
   CONTRACT_VERSION,
   ensureStoreSession,
   RewindEngine,
+  rewindStart,
   seqOfUserMessage,
   storeSessionOf,
   type FilesCommit,
@@ -283,10 +284,12 @@ function createCandidatesHandler(agentsOf: () => AgentLookup | undefined): Rewin
       if (agents === undefined) return failure('rewind/agents-unavailable', 'agent registry is unavailable')
       const agent = agents.get(sessionId as SessionId)
       if (agent === undefined) return failure('rewind/session-not-found', `session ${sessionId} is not attached`)
-      // Full surface (the store's 100-candidate window), not the loaded chat window.
+      // Read the whole eligible range even when only a page is visible in Chat.
+      const { session } = agent
+      const events = await session.readEvents(rewindStart(session))
       return Response.json({
         ok: true,
-        value: { candidates: listRewindCandidates(await agent.session.readEvents(), agent.session.surface.nodes) },
+        value: { candidates: listRewindCandidates(events, session.surface.nodes) },
       } satisfies CandidatesResult)
     } catch (error) {
       return failure('rewind/failed', error instanceof Error ? error.message : String(error))
@@ -441,7 +444,19 @@ function createContractHandlers(deps: ContractRouteDeps): {
     if (mode !== 'conversation' && mode !== 'files' && mode !== 'both') {
       return contractFailure('bad-request', 'mode must be conversation, files or both')
     }
-    const result = await deps.engine.commit({ agent, seq, headSeq, mode })
+    const confirmed = parsed.payload['confirmedChanges']
+    const confirmedChanges = new Map<string, 'restore' | 'delete'>()
+    if (confirmed !== undefined) {
+      if (!Array.isArray(confirmed)) return contractFailure('bad-request', 'confirmedChanges must be an array')
+      for (const change of confirmed) {
+        if (!isRecord(change) || typeof change['path'] !== 'string'
+          || (change['action'] !== 'restore' && change['action'] !== 'delete') || confirmedChanges.has(change['path'])) {
+          return contractFailure('bad-request', 'invalid confirmed file change')
+        }
+        confirmedChanges.set(change['path'], change['action'])
+      }
+    }
+    const result = await deps.engine.commit({ agent, seq, headSeq, mode, ...(confirmed === undefined ? {} : { confirmedChanges }) })
     if (!result.ok) {
       if (result.code === 'internal') deps.logError(`[dsh-rewind] commit failed: ${result.message}`)
       return contractFailure(result.code, result.message)

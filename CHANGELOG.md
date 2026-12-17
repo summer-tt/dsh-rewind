@@ -12,6 +12,13 @@ and the release steps are documented in
 
 **Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.28.1...vNEXT
 
+## [0.28.1+1.0] - 2026-12-17
+
+### Added
+
+- Rewind prompts in side conversations using the message action, `/rewind` or `/undo`. The side tab keeps its inherited history and its own composer draft.
+- Review shared workspace changes before a side conversation restores files. The plugin checks the confirmed paths and actions again before writing.
+
 ## [0.28.1] - 2026-12-17
 
 > 适配 DSH `>=0.3.0-rc.1 <0.4.0-0`

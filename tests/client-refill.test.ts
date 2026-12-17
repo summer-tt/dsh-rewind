@@ -7,8 +7,8 @@
  * `fetch`; the session face and composer are hand fakes.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
-import { runRewindAndFill } from '../src/client/rewind-flow.ts'
+import type { SessionEventWindow, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
+import { isSideTarget, runRewindAndFill, writeComposer } from '../src/client/rewind-flow.ts'
 import type { PreviewValue } from '../src/client/host-api.ts'
 import { CLASS } from '../src/client/styles.ts'
 
@@ -83,6 +83,7 @@ async function run(overrides: {
   seq?: number
   mode?: 'conversation' | 'both'
   mainView?: boolean
+  confirmed?: PreviewValue
   setComposerText?: (sessionId: string, text: string) => boolean
   restoreImages?: (sessionId: string, images: readonly { attachmentId: string }[]) => Promise<void>
   failureText?: (code: string) => string
@@ -95,6 +96,7 @@ async function run(overrides: {
     overrides.setComposerText ?? vi.fn(() => true),
     overrides.restoreImages,
     overrides.failureText ?? (code => `E:${code}`),
+    overrides.confirmed,
   )
 }
 
@@ -104,7 +106,47 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
+describe('side conversation boundaries', () => {
+  it('uses the latest inherited divider for ids and seqs across history pages, ignoring resume markers', () => {
+    const messages = [
+      { type: 'session/end-seed', seq: 1, data: { inherited: true } },
+      { type: 'user/message', seq: 2, data: { id: 'main' } },
+      { type: 'session/end-seed', seq: 3, data: { inherited: true } },
+      { type: 'user/message', seq: 4, data: { id: 'side' } },
+      { type: 'session/end-seed', seq: 5, data: {} },
+    ].map(event => ({ type: 'event', event }))
+    const page = { entries: messages.slice(3) } as unknown as SessionEventWindow
+    const full = { entries: messages } as unknown as SessionEventWindow
+    expect(isSideTarget(page, 'side')).toBe(true)
+    expect(isSideTarget(full, 'main')).toBe(false)
+    expect(isSideTarget(full, 2)).toBe(false)
+    expect(isSideTarget(full, 'side')).toBe(true)
+    expect(isSideTarget(full, 4)).toBe(true)
+  })
+
+  it('does not move keyboard focus to a side tab through the DOM fallback', () => {
+    const main = composer('main')
+    main.tabIndex = 0
+    main.focus()
+    const side = composer('side')
+    expect(writeComposer('text', undefined, 'side')).toBe(false)
+    expect(document.activeElement).toBe(main)
+    expect(side.textContent).toBe('')
+  })
+})
+
 describe('runRewindAndFill', () => {
+  it('rechecks the confirmed file list and session head before committing a side rewind', async () => {
+    composer()
+    const calls = stubContract({})
+    await run({ mode: 'both', confirmed: previewValue({ headSeq: 10 }) })
+    await run({ mode: 'both', confirmed: previewValue({ files: { available: true, changes: [{ path: 'x', action: 'delete' }], skipped: [] } }) })
+    expect(calls.map(call => call.url)).toEqual(['./api/dsh-rewind/v1/preview', './api/dsh-rewind/v1/preview'])
+    expect(hintText()).toBe('E:impact-changed')
+    await run({ mode: 'both', confirmed: previewValue() })
+    expect(calls.at(-1)?.body).toMatchObject({ confirmedChanges: [], mode: 'both' })
+  })
+
   it('previews, commits the bound head, then refills the withdrawn text', async () => {
     composer()
     const calls = stubContract({})
@@ -207,6 +249,7 @@ describe('runRewindAndFill', () => {
     const setText = vi.fn(() => true)
     await run({ mode: 'both', setComposerText: setText })
     expect(setText).toHaveBeenCalledWith('s1', TEXT)
+    expect(hintText()).toBe('E:files-incomplete')
   })
 
   it('turns a transport timeout into a generic hint instead of an unhandled rejection', async () => {

@@ -15,8 +15,8 @@
  * @module dsh-rewind/client/rewind-flow
  */
 
-import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
-import { commitOverApi, previewOverApi, type RewindTarget } from './host-api.ts'
+import type { SessionEventWindow, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
+import { commitOverApi, previewOverApi, type PreviewValue, type RewindTarget } from './host-api.ts'
 import { imageRefsOf, type ImageBlockLike, type MessageImageRef } from './hidden.ts'
 import { rewindLog } from './log.ts'
 import { CLASS } from './styles.ts'
@@ -30,6 +30,34 @@ const COMPOSER_EDITABLE_SELECTOR = '[data-composer-input]'
 
 /** The conversation root DSH marks with the session it renders. */
 const CONVERSATION_SESSION_SELECTOR = '[data-conversation-session]'
+
+/** A commit can finish after the user has started typing in another pane. */
+export function otherComposerFocused(sessionId: string): boolean {
+  const active = document.activeElement?.closest(COMPOSER_EDITABLE_SELECTOR)
+  const owner = active?.closest<HTMLElement>(CONVERSATION_SESSION_SELECTOR)
+  return owner != null && owner.dataset.conversationSession !== sessionId
+}
+
+// Each loaded window is an immutable, contiguous tail. Once paging reaches
+// inherited prompts, the latest inherited end-seed is in that same window.
+const inheritedByWindow = new WeakMap<SessionEventWindow, { divider: number; ids: Set<string> }>()
+
+/** Hide inherited rows for both durable message ids and steering seqs. The Host checks the full log. */
+export function isSideTarget(window: SessionEventWindow, target: RewindTarget): boolean {
+  let prefix = inheritedByWindow.get(window)
+  if (prefix === undefined) {
+    const { entries } = window
+    const cut = entries.findLastIndex(({ event }) => event.type === 'session/end-seed' && event.data.inherited === true)
+    const ids = new Set<string>()
+    for (let i = 0; i < cut; i++) {
+      const { event } = entries[i]!
+      if (event.type === 'user/message') ids.add(event.data.id)
+    }
+    prefix = { divider: cut < 0 ? -1 : entries[cut]!.event.seq, ids }
+    inheritedByWindow.set(window, prefix)
+  }
+  return typeof target === 'number' ? target > prefix.divider : !prefix.ids.has(target)
+}
 
 /**
  * The session input facade's write face (structural, so the plugin
@@ -57,6 +85,7 @@ interface ComposerDraftWriter {
  * the composer write (the primary channel is the `setDraft` facade).
  */
 function fillComposerEditable(text: string, sessionId: string): boolean {
+  if (otherComposerFocused(sessionId)) return false
   const editable = composerSurface(sessionId)
   if (editable === null) return false
   editable.focus()
@@ -108,7 +137,7 @@ export function writeComposer(text: string, facade: ComposerDraftWriter | undefi
       facade.setDraft(text)
       try {
         // The confirm popover held the keyboard; give it back, caret included.
-        facade.focus?.()
+        if (!otherComposerFocused(sessionId)) facade.focus?.()
       } catch {
         // Focus is presentation; the restored draft is what matters.
       }
@@ -133,19 +162,21 @@ function imageRefsOfWithdraw(attachments: readonly unknown[]): readonly MessageI
  * @param session - the live session face the rewind targets.
  * @param target - the target user message: its seq, or its durable message id.
  * @param mode - `conversation` (context only) or `both` (context + files).
- * @param isMainViewSession - fill only the session the main view retains.
+ * @param canRefill - check the original session still owns a mounted composer.
  * @param setComposerText - writes one session's composer draft.
  * @param restoreImages - restores the target's images into the composer draft.
  * @param failureText - localizes one stable contract failure code.
+ * @param confirmed - the file impact the user actually confirmed in a shared workspace.
  */
 export async function runRewindAndFill(
   session: SessionFace,
   target: RewindTarget,
   mode: 'conversation' | 'both',
-  isMainViewSession: (sessionId: string) => boolean,
+  canRefill: (sessionId: string) => boolean,
   setComposerText: (sessionId: string, text: string) => boolean,
   restoreImages?: (sessionId: string, images: readonly MessageImageRef[]) => Promise<void>,
   failureText?: (code: string) => string,
+  confirmed?: PreviewValue,
 ): Promise<void> {
   const textOfFailure = (code: string): string => failureText?.(code) ?? code
   const preview = await previewOverApi(session.sessionId, target)
@@ -160,7 +191,15 @@ export async function runRewindAndFill(
     return
   }
   const withdraw = preview.value.withdraw
-  const result = await commitOverApi(session.sessionId, target, preview.value.headSeq, mode)
+  if (confirmed !== undefined && mode === 'both' && (
+    confirmed.headSeq !== preview.value.headSeq || !confirmed.files.available || !preview.value.files.available
+    || JSON.stringify(confirmed.files.changes) !== JSON.stringify(preview.value.files.changes)
+  )) {
+    showHint(session.sessionId, textOfFailure('impact-changed'))
+    return
+  }
+  const changes = confirmed?.files.available && mode === 'both' ? confirmed.files.changes : undefined
+  const result = await commitOverApi(session.sessionId, target, preview.value.headSeq, mode, changes)
   if (result === null) {
     rewindLog.warn('refill', `commit request timed out for ${target}`)
     showHint(session.sessionId, textOfFailure('internal'))
@@ -176,7 +215,11 @@ export async function runRewindAndFill(
   }
   // The user may have switched sessions while the commit ran — fill only the
   // composer of the session the rewind actually happened in.
-  if (!isMainViewSession(session.sessionId)) return
+  if (!canRefill(session.sessionId)) return
+  const files = result.value.files
+  if (files && (!files.applied || files.failed.length > 0 || files.skipped.length > 0)) {
+    showHint(session.sessionId, textOfFailure('files-incomplete'))
+  }
   // Restore the withdrawn message's images FIRST: adding draft attachments
   // never clobbers an in-progress draft, so this is NOT gated by the
   // empty-composer guard below. Best-effort — a restore failure leaves the text
@@ -189,7 +232,7 @@ export async function runRewindAndFill(
       rewindLog.warn('refill', `image restore for ${target} threw`, error)
     }
   }
-  if (withdraw.text === '') return
+  if (withdraw.text === '' || !canRefill(session.sessionId)) return
   // Empty-composer guard (Claude Code parity): never clobber a draft the user
   // is already editing.
   if (composerText(session.sessionId).trim() !== '') return

@@ -1,12 +1,13 @@
 # Machine-local
 AGENTS.local.md
 /internal
+/.worktrees/
 
 # Dependencies
 node_modules/
 
-# Build and release artifacts
-/lib
+# Git installs use the prebuilt Host, Client and declarations in lib/.
+/lib/_client.js
 *.tgz
 *.tsbuildinfo
 

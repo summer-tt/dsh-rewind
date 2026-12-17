@@ -130,6 +130,24 @@ describe('openPopover (a failed impact probe settles the modes step)', () => {
 })
 
 describe('openPopover (the impact step reports checkpointing-off)', () => {
+  it('warns about the shared workspace and binds the side confirmation to the displayed preview', async () => {
+    const value = previewValue([{ path: '/shared', action: 'restore' }])
+    const onRewind = vi.fn()
+    openPopover({
+      session: fakeSession(), target: 5, preview: 'hello', anchor: document.body, t, onRewind,
+      sideConversation: true, previewCall: async () => ({ kind: 'success', value }),
+    })
+    await settle()
+    document.querySelectorAll<HTMLButtonElement>(`.${CLASS.popoverOption}`)[1]!.click()
+    await settle()
+    const impact = document.querySelector(`.${CLASS.popoverImpact}`)!.textContent
+    expect(impact).toContain('popover.sharedWorkspace')
+    expect(impact).toContain('popover.impact.restore:/shared')
+    expect(onRewind).not.toHaveBeenCalled()
+    document.querySelector<HTMLButtonElement>(`.${CLASS.popoverPrimary}`)!.click()
+    expect(onRewind).toHaveBeenCalledWith('both', value)
+  })
+
   /** Open, settle a successful preview, then enter the both-mode impact step. */
   async function impactText(
     changes: readonly { path: string; action: 'restore' | 'delete' }[],

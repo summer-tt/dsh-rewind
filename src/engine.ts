@@ -124,6 +124,17 @@ function readLog(session: Session): Promise<readonly SessionEvent[]> {
   return session.readEvents()
 }
 
+/** Side conversations may withdraw only their own prompts. Ordinary forks keep their full surface. */
+export function rewindStart(session: Session): SessionLogOffset {
+  return session.header.origin === 'side' ? session.inheritedEventCount : SessionLogOffset(0)
+}
+
+function assertOwnTarget(session: Session, seq: number): void {
+  if (seq < rewindStart(session)) {
+    throw new EngineFailureError('target-missing', `message at seq ${seq} belongs to inherited history`)
+  }
+}
+
 /**
  * The event at one log position; `seq` indexes the log directly (the
  * `seq = log.length` contiguity contract), so `events` must be the full
@@ -290,6 +301,7 @@ export class RewindEngine {
     readonly seq: number
   }): Promise<EngineResult<PreviewValue>> {
     try {
+      assertOwnTarget(input.session, input.seq)
       const events = await readLog(input.session)
       const plan = planOf(events, input.session, input.seq)
       const files = await this.previewFiles(input.session, targetMessageIdOf(events, plan.targetSeq))
@@ -319,6 +331,7 @@ export class RewindEngine {
     readonly seq: number
     readonly headSeq: number
     readonly mode: RewindMode
+    readonly confirmedChanges?: ReadonlyMap<string, 'restore' | 'delete'>
     readonly signal?: AbortSignal
   }): Promise<EngineResult<CommitValue>> {
     const { agent, mode } = input
@@ -349,7 +362,7 @@ export class RewindEngine {
           }
           return {
             ok: true,
-            value: { files: await this.commitFiles(session, targetMessageIdOf(events, plan.targetSeq)) },
+            value: { files: await this.commitFiles(session, targetMessageIdOf(events, plan.targetSeq), input.confirmedChanges) },
           }
         }
         if (agent.status !== 'idle') {
@@ -378,7 +391,7 @@ export class RewindEngine {
         })
         const value: CommitValue = {
           conversation: { rewound: true as const },
-          ...(mode === 'conversation' ? {} : { files: await this.commitFiles(session, messageId) }),
+          ...(mode === 'conversation' ? {} : { files: await this.commitFiles(session, messageId, input.confirmedChanges) }),
         }
         return { ok: true, value }
       } finally {
@@ -391,6 +404,8 @@ export class RewindEngine {
 
   /** Resolve one seq to its human user message, or `target-missing`. */
   private async targetEventOf(session: Session, seq: number): Promise<void> {
+    // Reject inherited targets before a commit can cancel a running side turn.
+    assertOwnTarget(session, seq)
     // A one-event window: the pre-reservation check never needs the whole log.
     const [event] = await session.readEvents(SessionLogOffset(seq), SessionLogOffset(seq + 1))
     if (event === undefined || !isHumanUserMessageEvent(event)) {
@@ -422,12 +437,16 @@ export class RewindEngine {
   }
 
   /** Apply the file effect for one target, or report why it did not run. */
-  private async commitFiles(session: Session, messageId: string | undefined): Promise<FilesCommit> {
+  private async commitFiles(
+    session: Session,
+    messageId: string | undefined,
+    confirmedChanges?: ReadonlyMap<string, 'restore' | 'delete'>,
+  ): Promise<FilesCommit> {
     if (messageId === undefined) return { applied: false, reason: 'no-checkpoint' }
     await ensureStoreSession(this.deps.store, session, this.log)
     let outcome: RestoreOutcome
     try {
-      outcome = await this.deps.store.restoreAfter(session.id, messageId)
+      outcome = await this.deps.store.restoreAfter(session.id, messageId, confirmedChanges)
     } catch (error) {
       if (error instanceof UnknownStoreVersionError) {
         this.log(`[dsh-rewind] checkpoint store v${error.version} is newer than this plugin understands; file restore skipped`)

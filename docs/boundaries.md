@@ -151,6 +151,14 @@ Where there is no official path to join — an in-process paged read — the plu
 does without: the host's own history loading instead of pagination that accounts
 for the hidden rows.
 
+## Side conversations
+
+The side conversation owns the prompts after its fork boundary. The picker,
+preview and commit use the Session's `inheritedEventCount` to exclude earlier
+messages even when the user expands inherited history. The marker and file
+checkpoints belong to the side Session. Ordinary branches keep their existing
+target range. A conversation-only rewind leaves the shared workspace untouched.
+
 ## Subagents, and what "minimal" means
 
 A subagent runs its own session. Its files are not backed up, and a rewind of the

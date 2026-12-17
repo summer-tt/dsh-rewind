@@ -161,6 +161,10 @@ The plugin does not take on these responsibilities. The boundary contract is in
 - It does **not** roll back whole-log state: search, telemetry and `/export`
   still see withdrawn messages (by design; see [boundaries](boundaries.md)).
 - It does **not** restore files that never entered tracking.
+- The side conversation UI confirms a list of paths and actions. The Host
+  derives every action from the side Session's store and checks the list again
+  before writing. This check cannot detect edits that leave the same path and
+  action in the plan. Another conversation can still edit a shared file.
 - **Subagent session edits are not tracked**: a subagent runs its own session,
   so its files cannot be restored by a rewind of the parent, and the plugin
   offers no rewind inside one. See [boundaries](boundaries.md).

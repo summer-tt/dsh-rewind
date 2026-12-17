@@ -345,7 +345,11 @@ export class SnapshotStore {
   }
 
   /** Restore the workspace to one message's checkpoint. */
-  async restoreAfter(sessionId: string, messageId: string): Promise<RestoreOutcome> {
+  async restoreAfter(
+    sessionId: string,
+    messageId: string,
+    confirmedChanges?: ReadonlyMap<string, FileImpact['action']>,
+  ): Promise<RestoreOutcome> {
     return await this.withLock(sessionId, async (state) => {
       this.assertUsable(state)
       const plan = await this.planLocked(state, messageId)
@@ -355,6 +359,12 @@ export class SnapshotStore {
       const failed: { path: string; message: string }[] = [...plan.failed]
       if (plan.noCheckpoint) {
         return { restored, deleted, skipped, failed, noCheckpoint: true }
+      }
+      // A different session may have touched the workspace during cancellation.
+      // Confirmation may only narrow a store-derived plan, never supply write paths.
+      if (confirmedChanges && plan.actions.some(action => confirmedChanges.get(action.path) !== action.action)) {
+        for (const action of plan.actions) failed.push({ path: action.path, message: 'File impact changed after confirmation' })
+        return { restored, deleted, skipped, failed, noCheckpoint: false }
       }
       for (const action of plan.actions) {
         if (!(await parentStillMatches(action.path, action.parent))) {

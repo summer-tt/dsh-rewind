@@ -19,7 +19,7 @@
  */
 
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { PreviewCall, PreviewOutcome, RewindTarget } from './host-api.ts'
+import type { PreviewCall, PreviewOutcome, PreviewValue, RewindTarget } from './host-api.ts'
 import { availabilityKey, contractErrorKey } from './errors.ts'
 import type { RewindKey } from './locales.ts'
 import { rewindLog } from './log.ts'
@@ -42,7 +42,9 @@ export interface PopoverOptions {
    * the callback owns the preview/commit + composer-refill lifecycle (see
    * runRewindAndFill in rewind-flow.ts).
    */
-  readonly onRewind?: (mode: 'conversation' | 'both') => void
+  readonly onRewind?: (mode: 'conversation' | 'both', confirmed?: PreviewValue) => void
+  /** The side tab and its source write to the same workspace. */
+  readonly sideConversation?: boolean
   /** Live file-checkpointing policy, for the incomplete-restore note. */
   readonly checkpointingEnabled?: boolean
   /** Preview transport for this popover; defaults to the unavailable channel. */
@@ -183,7 +185,8 @@ interface DurablePopoverOptions {
   readonly target: RewindTarget
   readonly anchor: HTMLElement
   readonly t: Translate
-  readonly onRewind: (mode: 'conversation' | 'both') => void
+  readonly onRewind: NonNullable<PopoverOptions['onRewind']>
+  readonly sideConversation: boolean
   readonly checkpointingEnabled: boolean
   readonly previewCall: PreviewCall
 }
@@ -238,13 +241,9 @@ function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: 
         ...restores.map(path => t('popover.impact.restore', { path })),
         ...deletes.map(path => t('popover.impact.delete', { path })),
       ]
-      if (!opts.checkpointingEnabled) {
-        const list = document.createElement('div')
-        list.textContent = lines.join('\n')
-        impact.replaceChildren(list, el('div', CLASS.popoverNote, t('popover.backupDisabled')))
-      } else {
-        impact.textContent = lines.join('\n')
-      }
+      impact.textContent = lines.join('\n')
+      if (opts.sideConversation) impact.prepend(el('div', CLASS.popoverNote, t('popover.sharedWorkspace')))
+      if (!opts.checkpointingEnabled) impact.append(el('div', CLASS.popoverNote, t('popover.backupDisabled')))
     }
     confirm.disabled = false
     // The confirm is the step's only action; focus it as it becomes enabled
@@ -252,7 +251,7 @@ function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: 
     confirm.focus()
     confirm.addEventListener('click', () => {
       closePopover()
-      opts.onRewind('both')
+      opts.onRewind('both', opts.sideConversation ? outcome.value : undefined)
     })
   })().catch((error: unknown) => {
     // The step still has to settle, but an unexpected fault is the only trace a
@@ -441,6 +440,7 @@ export function openPopover(opts: PopoverOptions): void {
     anchor,
     t,
     onRewind,
+    sideConversation: opts.sideConversation === true,
     checkpointingEnabled: opts.checkpointingEnabled !== false,
     previewCall: opts.previewCall ?? UNAVAILABLE,
   }

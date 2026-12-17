@@ -16,6 +16,7 @@ import { useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { TakeoverStore } from './claim.ts'
+import type { RewindTarget } from './host-api.ts'
 import { RewindIcon } from './icon.tsx'
 import type { RewindKey } from './locales.ts'
 import type { RowAction, RowActionRenderer } from './mount.tsx'
@@ -77,13 +78,13 @@ function GatedRowAction(props: {
  * One gated button for an eligible session, nothing otherwise or while a
  * third-party claim or button takeover owns the trigger.
  */
-function gatedEntry<P extends { readonly sessionId: string }>(
+function gatedEntry<P extends RowAction | UserActionTarget>(
   t: Translate,
-  eligible: (sessionId: string) => boolean,
+  eligible: (sessionId: string, target: RewindTarget) => boolean,
   open: (props: P, anchor: HTMLElement) => void,
   takeover: TakeoverStore,
 ): (props: P) => ReactNode {
-  return props => (eligible(props.sessionId) ? (
+  return props => (eligible(props.sessionId, 'seq' in props ? props.seq : props.messageId) ? (
     <GatedRowAction
       takeover={takeover}
       t={t}
@@ -97,7 +98,7 @@ function gatedEntry<P extends { readonly sessionId: string }>(
 /** The A2 mount's action renderer (the steering row it takes over). */
 export function rewindActionRenderer(
   t: Translate,
-  eligible: (sessionId: string) => boolean,
+  eligible: (sessionId: string, target: RewindTarget) => boolean,
   open: (row: RowAction, anchor: HTMLElement) => void,
   takeover: TakeoverStore,
 ): RowActionRenderer {
@@ -138,7 +139,7 @@ function textOf(nodes: { values(): readonly ChatNodeText[] }, messageId: string)
 
 /** The official `conversation.chat.user-actions` entry (durable message id). */
 export function rewindSlotEntry(
-  eligible: (sessionId: string) => boolean,
+  eligible: (sessionId: string, target: RewindTarget) => boolean,
   open: (target: UserActionTarget, anchor: HTMLElement, text: string) => void,
   takeover: TakeoverStore,
 ): (props: UserActionSlotProps) => ReactNode {

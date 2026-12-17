@@ -54,6 +54,10 @@ The default install is built for the latest stable DSH release. If you are on a 
 2. **Select it.** A small popover offers the two modes — "conversation only" or "conversation and files".
 3. After restoring the conversation, the original prompt from the selected message is restored into the input field so you can re-send or edit it.
 
+**Side conversations** support the message button, `/rewind` and `/undo`. You can select prompts sent in that side conversation. Inherited messages and the main conversation's history stay intact. Rewind refills the original side composer while it is open and preserves any existing draft text.
+
+The main and side conversations share a workspace. Review the file list before confirming a file restore. Restoring the side conversation's checkpoint can overwrite later edits to the same files in the main conversation.
+
 **Keyboard**: both the candidate picker and the mode popover support ↑↓ to move, Enter to confirm, Esc to cancel/back.
 
 <details>

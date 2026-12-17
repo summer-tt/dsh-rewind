@@ -152,6 +152,7 @@ function takeoverStore(initial: TakeoverSnapshot = {
 function depsFor(session: SessionFace, takeover = takeoverStore()) {
   return {
     sessionOf: () => session,
+    canRefill: () => true,
     setComposerText: vi.fn(() => true),
     restoreImages: vi.fn(async () => {}),
     t: (key: string) => key,
@@ -383,7 +384,7 @@ describe('pending layer (matching and scope)', () => {
 })
 
 describe('pending layer (click → confirm → queue removal)', () => {
-  it('opens the retract dialog and removes the target on confirm', async () => {
+  it.each([true, false])('removes the target and refills only a retained composer (retained=%s)', async retained => {
     composer()
     const inbox = fakeSession()
     const deps = depsFor(inbox.session)
@@ -406,12 +407,15 @@ describe('pending layer (click → confirm → queue removal)', () => {
       .find(candidate => candidate.textContent === 'popover.confirm')
     await act(async () => {
       confirm?.click()
+      deps.canRefill = () => retained
       await Promise.resolve()
       await Promise.resolve()
     })
     expect(inbox.updateQueue).toHaveBeenCalledTimes(1)
     expect(inbox.updateQueue.mock.calls[0]?.[0]).toBe('a')
-    expect(deps.setComposerText).toHaveBeenCalledWith('s1', 'rewrite me')
+    if (retained) expect(deps.setComposerText).toHaveBeenCalledWith('s1', 'rewrite me')
+    else expect(deps.setComposerText).not.toHaveBeenCalled()
+    act(() => { root.unmount() })
   })
 })
 

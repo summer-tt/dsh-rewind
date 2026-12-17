@@ -20,11 +20,12 @@
  *     rewind still works;
  *  8. an over-cap tracked file is skipped and reported, never overwritten;
  *  9. a path that becomes a symlink is skipped, never written through.
+ * 10. a side conversation can rewind its own prompts while keeping inherited history.
  */
 import { Context } from '@deepseek-ai/cordis'
 import { FileSystem, FsTargetKey, FsVersion } from '@deepseek-ai/dsh-fs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { checkSessionLog, SessionId } from '@deepseek-ai/dsh-session'
+import { buildForkSeed, buildSessionHeader, checkSessionLog, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { Session } from '@deepseek-ai/dsh-session-store'
 import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -40,8 +41,8 @@ const CAP_BYTES = 1024
 await mkdir(wsDir, { recursive: true })
 
 /** Build a detached Session over a seed log (replaces the removed Session.create). */
-function newSession(id, seed, header, projections) {
-  const log = checkSessionLog(id, header, seed, undefined, 'snapshot')
+function newSession(id, seed, header, projections, inheritedEventCount) {
+  const log = checkSessionLog(id, header, seed, inheritedEventCount, 'snapshot')
   return Session.fromData(new ArraySessionData(log, ctx.sessionData), { mode: 'create', projections })
 }
 
@@ -324,6 +325,25 @@ if (process.platform !== 'win32') {
   check('symlink path is reported as skipped with a reason', both.ok === true
     && both.value.files.skipped.some(item => item.path === file), JSON.stringify(both))
   check('symlink target is untouched', await readFile(victim, 'utf8') === 'victim', await readFile(victim, 'utf8'))
+}
+
+// 10. Drive the built plugin against a real fork seed and a separate source session.
+{
+  const source = newSession(SessionId('verify-source'))
+  const parent = await runUserStep(source, 'source question')
+  const events = await source.readEvents()
+  const id = SessionId('verify-side')
+  const header = buildSessionHeader(id, { origin: 'side', isSeeded: true, parentSession: source.id })
+  const side = newSession(id, buildForkSeed(events, parent.seq), header, undefined, SessionLogOffset(events.length))
+  const own = await runUserStep(side, 'side question')
+  const candidates = await apiPost('/api/dsh-rewind/candidates', { sessionId: id })
+  const rows = candidates.result.value?.candidates
+  check('side picker lists only local prompts', rows?.length === 1 && rows[0].seq === own.seq, JSON.stringify(rows))
+  const denied = await apiPost('/api/dsh-rewind/v1/preview', { sessionId: id, messageId: parent.message.id })
+  check('side preview refuses inherited messages', denied.result.error?.code === 'target-missing', JSON.stringify(denied))
+  const committed = await commitOf(side, own.seq, side.seq - 1, 'conversation')
+  check('side rewind preserves source and inherited history', committed.value?.conversation?.rewound === true
+    && source.seq === events.length && side.surface.nodes.includes(parent.seq) && !side.surface.nodes.includes(own.seq), JSON.stringify(committed))
 }
 
 console.log(failures === 0 ? 'verify-host: ok' : `verify-host: ${failures} failure(s)`)

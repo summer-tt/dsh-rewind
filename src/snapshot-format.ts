@@ -35,12 +35,11 @@ export const META_FILE = 'meta.json'
 
 /** Thrown when a store is newer than this build understands. */
 export class UnknownStoreVersionError extends Error {
-  constructor(
-    /** The version found on disk. */
-    readonly version: number,
-    /** Where it was found. */
-    readonly source: string,
-  ) {
+  /**
+   * @param version - the version found on disk.
+   * @param source - where it was found.
+   */
+  constructor(readonly version: number, readonly source: string) {
     super(`checkpoint store version ${version} is newer than this plugin understands (${source})`)
     this.name = 'UnknownStoreVersionError'
   }

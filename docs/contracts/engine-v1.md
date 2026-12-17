@@ -143,6 +143,12 @@ Exactly one of `seq` and `messageId`.
 | `both` | The existing "rewind and restore" behavior. |
 
 - `mode` and `headSeq` are required.
+- `confirmedChanges` optionally carries the preview's `files.changes` array.
+  Each entry must have a unique `path` and an `action` of `restore` or `delete`.
+  The side conversation UI sends this list when confirming a combined rewind.
+  If the store plans an operation outside that list, it leaves all files alone
+  and reports the planned actions in `files.failed`. A committed conversation
+  rewind still stands.
 - The response contains **only the requested effects**. A `conversation`-only
   response has no `files` key; a `files`-only response has no `conversation` key.
 - `headSeq` must equal the session's current last-event seq. A mismatch is
@@ -273,6 +279,8 @@ none is hide-only.
 
 `seq` must identify a human `user/message` currently on the model-visible
 surface. Messages cut by an earlier rewind or compaction are `target-missing`.
+In a side conversation, inherited messages also return `target-missing` for
+both `seq` and `messageId`, before any cancellation or file operation.
 Checkpoints are located by that message's id; no checkpoint makes the file
 effect unavailable while the conversation effect still runs. The last message
 is a valid target: the operation withdraws the message itself.
@@ -300,7 +308,8 @@ is a valid target: the operation withdraws the message itself.
 
 ### 7.4 Binding and concurrency
 
-- The server stores no plan state. `headSeq` is the only binding value.
+- The server stores no plan state. `headSeq` binds the conversation and
+  `confirmedChanges` optionally limits the set of file operations.
 - The order and the zero-write rule are in §3.3. A replayed conversation commit
   reports `head-changed` (its head moved), while the same now-cut target with a
   current head is `target-missing`.

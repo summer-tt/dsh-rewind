@@ -88,7 +88,7 @@ interface FakeNodeEntry {
 interface MountOptions {
   readonly commandUi?: unknown
   /** Host command names the Session catalog owns (empty when omitted). */
-  readonly hostCommands?: readonly string[]
+  readonly hostCommands?: readonly string[] | ((id: string) => readonly string[])
 }
 
 /** Mount the client half on a minimal fake context. */
@@ -142,7 +142,10 @@ function mountClient(nodes: FakeNodeEntry[] = [], options: MountOptions = {}): M
   // can swap in a surface that refuses one name.
   const commandUi = options.commandUi ?? shippedCommandUi
   const remote = {
-    commands: { list: async () => ({ ok: true as const, value: (options.hostCommands ?? []).map(name => ({ name })) }) },
+    commands: { list: async (id: string) => {
+      const commands = typeof options.hostCommands === 'function' ? options.hostCommands(id) : options.hostCommands ?? []
+      return { ok: true as const, value: commands.map(name => ({ name })) }
+    } },
     $on: () => () => {},
   }
   const ctx = {
@@ -216,6 +219,7 @@ function open(session: SessionFace, t: PopoverOptions['t']): void {
 
 afterEach(() => {
   closePopover()
+  vi.unstubAllGlobals()
   document.body.innerHTML = ''
   document.head.querySelectorAll('style[data-plugin]').forEach(node => { node.remove() })
   vi.restoreAllMocks()
@@ -234,7 +238,7 @@ describe('client plugin lifecycle', () => {
     // still a component takeover, and the zero-UI bridge mounts the pending
     // retract layer.
     expect(mounted.slotEntries.map(entry => entry.name))
-      .toEqual(['plugins.bundle.config', 'conversation.chat.user-actions', 'conversation.session.header.actions'])
+      .toEqual(['plugins.bundle.config', 'conversation.chat.user-actions', 'conversation.composer.dock'])
     expect(mounted.slotEntries[0]?.key).toBe('dsh-rewind-plugin')
     expect(mounted.slotEntries[1]?.id).toBe('dsh-rewind')
     expect(mounted.slotEntries[2]?.id).toBe('dsh-rewind-pending')
@@ -286,6 +290,82 @@ describe('client plugin lifecycle', () => {
     mounted.dispose()
   })
 
+  it('keeps main and side command catalogs separate and rejects inherited steering actions', async () => {
+    const mounted = mountClient([], { hostCommands: id => id === 'main' ? [REWIND] : [] })
+    const side = fakeSession()
+    const sessions = mounted.ctx.sessions as unknown as { binding(id: string): unknown; list: { getSnapshot(): unknown } }
+    const byId = {
+      main: { retainedBy: { mainView: 1 } },
+      s1: { origin: 'side', retainedBy: { sidechat: 1 } },
+      child: { origin: 'subagent', retainedBy: {} },
+    }
+    sessions.list.getSnapshot = () => ({ ids: Object.keys(byId), byId })
+    const entries = [{ event: { type: 'session/end-seed', seq: 5, data: { inherited: true } } }]
+    sessions.binding = id => ({ session: id === 's1' ? side : fakeSession(), eventSource: { getSnapshot: () => ({ entries }) } })
+    apply(mounted.ctx)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(mounted.contribution(REWIND)!.available({ sessionId: 'main' })).toBe(false)
+    for (const command of [REWIND, UNDO]) {
+      expect(mounted.contribution(command)!.available(side)).toBe(true)
+      expect(mounted.contribution(command)!.available({ sessionId: 'child' })).toBe(false)
+    }
+    const { buttons } = mounted.provided['dshRewind'] as RewindFace
+    expect(buttons.available('s1')).toBe(true)
+    expect(buttons.open({ sessionId: 's1', seq: 4, anchor: document.body })).toBe(false)
+    mounted.dispose()
+  })
+
+  it.each(['active', 'closed', 'draft', 'other-focused'])('rewinds through the side picker with the tab %s', async state => {
+    const mounted = mountClient()
+    const side = fakeSession()
+    const sessions = mounted.ctx.sessions as unknown as { binding(id: string): unknown; list: { getSnapshot(): unknown }; scope(id: string): string }
+    const retainedBy = { sidechat: 1 }
+    sessions.list.getSnapshot = () => ({ ids: ['s1'], byId: { s1: { origin: 'side', retainedBy } } })
+    sessions.binding = () => ({ session: side, eventSource: { getSnapshot: () => ({ entries: [] }) } })
+    sessions.scope = id => id
+    const setDraft = vi.fn()
+    const focus = vi.fn()
+    const get = mounted.ctx.get
+    mounted.ctx.get = name => name === 'conversation' ? { input: { for: (id: string) => ({
+      setDraft: (text: string) => setDraft(id, text), focus,
+      state: { getSnapshot: () => ({ draft: state === 'draft' ? 'preserve me' : '' }) },
+    }) } } : get(name)
+    document.body.innerHTML = '<div data-conversation-session="main"><div data-composer-input tabindex="0">main draft</div></div>'
+      + '<div data-conversation-session="s1"><div data-composer-input tabindex="0"></div></div>'
+    const [mainInput, sideInput] = document.querySelectorAll<HTMLElement>('[data-composer-input]')
+    const commits: unknown[] = []
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const reply = (value: unknown) => Response.json({ ok: true, value })
+      if (url.endsWith('/candidates')) return reply({ candidates: [{ seq: 8, time: 1000, preview: 'side question' }] })
+      if (url.endsWith('/preview')) return reply({ headSeq: 10, withdraw: { text: 'side question', attachments: [] }, files: { available: false, reason: 'no-checkpoint' } })
+      commits.push(JSON.parse(String(init.body)))
+      if (state === 'closed') retainedBy.sidechat = 0
+      if (state === 'other-focused') mainInput!.focus()
+      return reply({ conversation: { rewound: true } })
+    })
+    apply(mounted.ctx)
+    const picker = mounted.contribution(REWIND)!.ui as {
+      options(face: SessionFace): Promise<{ id: string }[]>
+      onSelect(option: { id: string }, face: SessionFace): void
+    }
+    const options = await picker.options(side)
+    expect(options.map(option => option.id)).toEqual(['8'])
+    picker.onSelect(options[0]!, side)
+    sideInput!.focus()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const chat = document.querySelector<HTMLButtonElement>(`.${CLASS.popoverOption}`)!
+    expect(document.activeElement).toBe(chat)
+    chat.click()
+    focus.mockClear()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(commits).toEqual([{ sessionId: 's1', seq: 8, headSeq: 10, mode: 'conversation' }])
+    if (state === 'closed' || state === 'draft') expect(setDraft).not.toHaveBeenCalled()
+    else expect(setDraft).toHaveBeenCalledWith('s1', 'side question')
+    if (state === 'other-focused') expect(focus).not.toHaveBeenCalled()
+    expect(mainInput!.textContent).toBe('main draft')
+    mounted.dispose()
+  })
+
   it('hides a host-owned name after the session check', async () => {
     const mounted = mountClient([], { hostCommands: [REWIND] })
     const sessions = mounted.ctx.sessions as unknown as {
@@ -330,7 +410,7 @@ describe('client plugin lifecycle', () => {
       expect.arrayContaining([
         'plugins.bundle.config',
         'conversation.chat.node',
-        'conversation.session.header.actions',
+        'conversation.composer.dock',
       ]),
     )
     mounted.dispose()
